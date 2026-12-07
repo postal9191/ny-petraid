@@ -87,3 +87,13 @@
 py -V:ContinuumAnalytics/Anaconda27-64 tests/test_logic.py
 py -V:ContinuumAnalytics/Anaconda27-64 build.py          # VER=1.0.1
 ```
+
+---
+
+## Авторство
+
+Мод свободный: бери, ставь, правь под себя. Одно условие — **если где-то размещаешь этот мод
+или его сборку, обязательно указывай автора и ссылку на этот репозиторий**:
+[github.com/postal9191/ny-petraid](https://github.com/postal9191/ny-petraid).
+
+Не выдавай мод за свой и не убирай эту строчку.
