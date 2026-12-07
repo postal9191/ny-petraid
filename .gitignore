@@ -1,0 +1,8 @@
+# build artifacts
+build/
+*.pyc
+*.mtmod
+*.log
+tests/run.log
+tests/dbg.py
+__pycache__/
