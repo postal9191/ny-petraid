@@ -46,6 +46,7 @@ _DEFAULTS = {
     'allowGold': 0,
     'maxGoldPerRaid': 0,
     'feedTargetState': 3,
+    'feedReserve': 0,
     'feedToRaidPoint': 'auto',
     'buyMissingFeed': True,
     'maxGoldPerFeed': 0,
@@ -334,6 +335,7 @@ class _AutoRaid(object):
         if not cfg.get('enabled', True):
             self._log.debug('step: mod disabled by config')
             return
+        self._feedBatchDeadline = 0
         if self._pending:
             if time.time() - self._pendingSince > 180:
                 self._log.note('pending %s timed out, clearing', self._pending)
@@ -402,6 +404,8 @@ class _AutoRaid(object):
         if state == RaidState.ACTIVE:
             self._captureReplay(controller)
 
+        if self._maintainPet(cfg, provider):
+            return
         if state == RaidState.FINISHED:
             self._onFinished(cfg, processor)
         elif state == RaidState.ACTIVE:
@@ -410,6 +414,32 @@ class _AutoRaid(object):
             self._onIdle(cfg, controller, provider, processor)
 
     # ---- branches ------------------------------------------------------
+
+    def _maintainPet(self, cfg, provider):
+        """Feed the pet regardless of the raid state.
+
+        The pet degrades while the raid is running, so feeding must not wait
+        for an idle raid: otherwise a five hour raid leaves it unfed all day.
+        """
+        if not cfg.get('feed', True):
+            return False
+        try:
+            if not provider.isValidConfig:
+                return False
+        except Exception:
+            return False
+        sig = self._petSignature(provider)
+        if sig != self._lastPetSig:
+            self._lastPetSig = sig
+            self._logPetState(provider)
+        needs = self._collectNeeds(provider)
+        self._log.debug('maintain: needs=%s', [(n[0], n[1]) for n in needs])
+        if not needs:
+            return False
+        # feed every hungry indicator at once: the bonus depends on all three
+        for need in needs:
+            self._feed(need)
+        return True
 
     def _onFinished(self, cfg, processor):
         self._log.debug('finished branch: receiveReward=%s', cfg.get('receiveReward'))
@@ -474,18 +504,6 @@ class _AutoRaid(object):
                 except Exception:
                     pass
             self._requestInfo()
-            return
-        sig = self._petSignature(provider)
-        if sig != self._lastPetSig:
-            self._lastPetSig = sig
-            self._logPetState(provider)
-        needs = self._collectNeeds(provider)
-        self._log.debug('idle branch: needs=%s', needs)
-        if needs:
-            if not cfg.get('feed', True):
-                self._skip('needs %s but feeding is off' % (needs,))
-                return
-            self._feed(needs[0])
             return
         if not self._raidReady(provider):
             self._skip('indicators below raidScalePoint (or stats unknown): not starting')
@@ -558,10 +576,11 @@ class _AutoRaid(object):
                             self._levelPoints(indicator, targetState)))
         if not entries:
             return []
-        self._log.debug('feed calc: raidPoint=%s targetState=%s entries=%s',
-                        getattr(self, '_raidPoint', 0), targetState,
-                        [(name, value, levelTarget) for name, value, _, _, _, levelTarget
-                         in entries])
+        self._log.note('feed calc: raidPoint=%s targetState=%s target=%s entries=%s',
+                       getattr(self, '_raidPoint', 0), targetState,
+                       self._cfg.get('feedReserve', 0),
+                       [(name, value, levelTarget, self._holdPoint(self._indicator(provider, name), levelTarget, self._maxPoints(provider, name)))
+                        for name, value, _, _, _, levelTarget in entries])
         mode = self._cfg.get('feedToRaidPoint', 'auto')
         raidPoint = self._raidPoint
         atLevel = all(value >= target for _, value, _, _, _, target in entries)
@@ -576,9 +595,10 @@ class _AutoRaid(object):
             maxPoints = getattr(indicator, 'maxPoints', 0) or 0
             if maxPoints and target > maxPoints:
                 target = maxPoints
-            if value >= target:
+            hold = self._holdPoint(indicator, target, maxPoints)
+            if value >= hold:
                 continue
-            amount = int(math.ceil(float(target - value) / scale))
+            amount = int(math.ceil(float(hold - value) / scale))
             if amount <= 0:
                 continue
             try:
@@ -589,6 +609,54 @@ class _AutoRaid(object):
                 owned = 0
             out.append((name, amount, owned, item, scale))
         return out
+
+    def _indicator(self, provider, name):
+        try:
+            return provider.config.indicators[name]
+        except Exception:
+            return None
+
+    def _maxPoints(self, provider, name):
+        indicator = self._indicator(provider, name)
+        return getattr(indicator, 'maxPoints', 0) or 0
+
+    def _stateOf(self, indicator, value):
+        try:
+            levels = list(getattr(indicator, 'levels', []) or [])
+        except Exception:
+            return -1
+        state = 0
+        for index, level in enumerate(levels):
+            if value >= (getattr(level, 'points', 0) or 0):
+                state = getattr(level, 'state', index)
+        return state
+
+    def _holdPoint(self, indicator, target, maxPoints):
+        """Value below which feeding starts.
+
+        The level bar in the game is 0..maxPoints split into the level points,
+        so sitting just above the level start means the bar is almost empty
+        and the pet drops a level on the next tick of degradation.  Feed as
+        soon as the reserve above the level start is used up.
+        """
+        try:
+            reserve = int(self._cfg.get('feedReserve', 0) or 0)
+        except (TypeError, ValueError):
+            reserve = 0
+        if not target:
+            return 0
+        if reserve == 1:
+            return target
+        if reserve <= 0:
+            span = (maxPoints - target) if (maxPoints and maxPoints > target) else 0
+            if span > 0:
+                reserve = max(1, int(span / 2))
+            else:
+                reserve = max(1, int(target / 4))
+        hold = target + reserve
+        if maxPoints and hold > maxPoints:
+            hold = maxPoints
+        return hold
 
     def _levelPoints(self, indicator, targetState):
         levels = list(getattr(indicator, 'levels', []) or [])
@@ -650,7 +718,11 @@ class _AutoRaid(object):
         amount = min(needItems, owned)
         self._log.note('feed %s: item=%s count=%s (have %s, need %s)',
                        name, itemId, amount, owned, needItems)
-        self._waitUntil = time.time() + self._intCfg('feedCooldown', 90)
+        deadline = getattr(self, '_feedBatchDeadline', 0) or 0
+        if not deadline:
+            deadline = time.time() + self._intCfg('feedCooldown', 90)
+            self._feedBatchDeadline = deadline
+        self._waitUntil = deadline
         try:
             requester.activateItem(itemId, amount)
         except Exception:
@@ -675,7 +747,11 @@ class _AutoRaid(object):
             return
         self._log.note('buy %s: item=%s count=%s price=%s %s cost=%s',
                        name, getattr(item, 'id', 0), count, price, currency, cost)
-        self._waitUntil = time.time() + self._intCfg('feedCooldown', 90)
+        deadline = getattr(self, '_feedBatchDeadline', 0) or 0
+        if not deadline:
+            deadline = time.time() + self._intCfg('feedCooldown', 90)
+            self._feedBatchDeadline = deadline
+        self._waitUntil = deadline
         try:
             requester.buyItems({int(getattr(item, 'id', 0)): int(count)})
         except Exception:
@@ -1481,11 +1557,13 @@ class _AutoRaid(object):
             parts = []
             for name in sorted(config.indicators.keys()):
                 indicator = config.indicators[name]
-                parts.append('%s=%s/level%02d=%s%s' % (
-                    name,
-                    (provider.playerInfo.indicators or {}).get(name, -1),
-                    targetState,
-                    self._levelPoints(indicator, targetState),
+                value = (provider.playerInfo.indicators or {}).get(name, -1)
+                levelPoint = self._levelPoints(indicator, targetState)
+                hold = self._holdPoint(indicator, levelPoint,
+                                       getattr(indicator, 'maxPoints', 0) or 0)
+                parts.append('%s=%s/level%02d=%s/hold=%s/state=%s%s' % (
+                    name, value, targetState, levelPoint, hold,
+                    self._stateOf(indicator, value),
                     ' locked' if provider.isIndicatorLocked(name) else ''))
             self._log.note('pet: raidPoint=%s; %s',
                            getattr(config, 'raidScalePoint', 0), '; '.join(parts))

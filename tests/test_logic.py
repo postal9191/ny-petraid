@@ -97,7 +97,7 @@ def test_feed():
     st = readyProvider(mod, {'satiety': 100, 'comfort': 400})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 5, 'comfort': 0}
-    auto = fresh(mod)
+    auto = fresh(mod, feedReserve=1)
     auto._step()
     check(st.names() == ['activateItem'], 'hungry pet -> activateItem (%r)' % (st.names(),))
     check(st.last('activateItem')[1:] == (101, 2),
@@ -113,7 +113,7 @@ def test_feed_capped_by_stock():
     st = readyProvider(mod, {'satiety': 0, 'comfort': 400})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 1, 'comfort': 0}
-    auto = fresh(mod)
+    auto = fresh(mod, feedReserve=1)
     auto._step()
     check(st.last('buyItems')[1] == {101: 2},
           'one item in stock -> the missing two are bought (%r)' % (st.last('buyItems'),))
@@ -131,7 +131,7 @@ def test_locked_indicator_ignored():
         '9': {'slots': [1, 1, 1], 'rewards': [{'duration': 3600}], 'weight': 1.0}}},
         'receiptLimits': {}, 'raidStatistics': {}}
     env.inventory.update({'credits': 10000})
-    auto = fresh(mod)
+    auto = fresh(mod, feedReserve=1)
     auto._step()
     check(st.names() == ['start'], 'locked activity does not block the raid (%r)' % (st.names(),))
 
@@ -326,14 +326,14 @@ def test_feed_target_state():
     st.playerInfo = fake_client.makePlayerInfo({'satiety': 2500, 'comfort': 5000})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 20, 'comfort': 20}
-    auto = fresh(mod, feedTargetState=3)
+    auto = fresh(mod, feedTargetState=3, feedReserve=1)
     auto._step()
     check(st.last('activateItem')[1:] == (101, 5),
           'target state 3 = 3000 points, 2500 -> ceil(500/100)=5 items (%r)'
           % (st.last('activateItem'),))
 
     st.calls = []
-    auto = fresh(mod, feedTargetState=1)
+    auto = fresh(mod, feedTargetState=1, feedReserve=1)
     auto._step()
     check(st.names() == [], 'level 1 target is already met -> no feeding')
 
@@ -350,20 +350,20 @@ def test_buy_missing_feed():
     st.playerInfo = fake_client.makePlayerInfo({'satiety': 2900, 'comfort': 4000})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 0, 'comfort': 0}
-    auto = fresh(mod)
+    auto = fresh(mod, feedReserve=1)
     auto._step()
     check(st.names() == ['buyItems'], 'empty stock -> buy_items (%r)' % (st.names(),))
     check(st.last('buyItems')[1] == {101: 1}, 'buys exactly the shortfall (%r)'
           % (st.last('buyItems'),))
 
     st.calls = []
-    auto = fresh(mod, maxGoldPerFeed=1)
+    auto = fresh(mod, maxGoldPerFeed=1, feedReserve=1)
     st.config.indicators['satiety'].item.price = 10
     auto._step()
     check(st.names() == [], 'maxGoldPerFeed caps the purchase')
 
     st.calls = []
-    auto = fresh(mod, buyMissingFeed=False)
+    auto = fresh(mod, buyMissingFeed=False, feedReserve=1)
     auto._step()
     check(st.names() == [], 'buyMissingFeed=false disables buying')
 
@@ -443,14 +443,14 @@ def test_level_target_without_overfeed():
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 50, 'comfort': 50}
 
-    auto = fresh(mod, feedTargetState=3, feedToRaidPoint=False)
+    auto = fresh(mod, feedTargetState=3, feedToRaidPoint=False, feedReserve=1)
     auto._step()
     check(st.last('activateItem')[1:] == (101, 5),
           'level 3 is the target, raid point above it is ignored (%r)'
           % (st.last('activateItem'),))
 
     st.calls = []
-    auto = fresh(mod, feedTargetState=3, feedToRaidPoint=True)
+    auto = fresh(mod, feedTargetState=3, feedToRaidPoint=True, feedReserve=1)
     auto._step()
     check(st.last('activateItem')[1:] == (101, 15),
           'feedToRaidPoint=true feeds up to the raid point instead (%r)'
@@ -472,7 +472,7 @@ def test_activity_is_fed_too():
                                                 'activity': 2500})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 10, 'comfort': 10, 'activity': 10}
-    auto = fresh(mod, feedTargetState=3)
+    auto = fresh(mod, feedTargetState=3, feedReserve=1)
     auto._step()
     check(st.last('activateItem')[1:] == (103, 5),
           'activity is maintained at level 3 as well (%r)' % (st.last('activateItem'),))
@@ -496,21 +496,23 @@ def test_readiness_guard():
         'receiptLimits': {}, 'raidStatistics': {}}
     env.inventory.update({'credits': 10 ** 7})
 
-    auto = fresh(mod, feedToRaidPoint=False)
+    auto = fresh(mod, feedToRaidPoint=False, feedReserve=1)
     auto._step()
     check(st.names() == [], 'below the raid point nothing is sent (%r)' % (st.names(),))
 
-    auto = fresh(mod, feedToRaidPoint='auto')
+    auto = fresh(mod, feedToRaidPoint='auto', feedReserve=1)
     auto._step()
-    check(st.last('activateItem')[1:] == (102, 10),
-          'auto mode tops the pet up to the raid point (%r)' % (st.last('activateItem'),))
+    tops = [c for c in st.calls if c[0] == 'activateItem']
+    check(sorted(c[1:] for c in tops) == [(101, 10), (102, 10)],
+          'auto mode tops both indicators up to the raid point in one tick (%r)'
+          % (st.calls,))
 
     st.calls = []
     st.meta = {'disclosedReceipts': {'public': {
         '9': {'slots': [1, 1, 1], 'rewards': [{'duration': 3600}], 'weight': 1.0}}},
         'receiptLimits': {}, 'raidStatistics': {}}
     st.playerInfo = fake_client.makePlayerInfo({'satiety': 4000, 'comfort': 4000})
-    auto = fresh(mod, feedToRaidPoint=False)
+    auto = fresh(mod, feedToRaidPoint=False, feedReserve=1)
     auto._step()
     check(st.names() == ['start'], 'raid starts once the raid point is met')
 
@@ -557,7 +559,7 @@ def test_buy_partial_deficit():
     st.playerInfo = fake_client.makePlayerInfo({'satiety': 2500, 'comfort': 4000})
     st.raidState = env.RaidState.NOT_ACTIVE
     st.currency = {'satiety': 2, 'comfort': 10}
-    auto = fresh(mod)
+    auto = fresh(mod, feedReserve=1)
     auto._step()
     check(st.names() == ['buyItems'], 'partial stock buys the deficit first (%r)'
           % (st.names(),))
@@ -1276,6 +1278,163 @@ def test_modslist_row_uses_short_status():
         for name in ('gui.modsListApi', 'gui.modsSettingsApi.view',
                      'gui.modsSettingsApi', 'gui'):
             sys.modules.pop(name, None)
+
+
+def test_feed_reserve_holds_level_with_margin():
+    env = setup()
+    import mod_nyPetRaid as mod
+    fake_client.makeConfig  # silence linters
+    # level 3 point = 3001 (as in the game config), bar ends at 9750
+    levels = [0, 1, 3001, 6001]
+    st = fake_client.STATE
+    st.config = fake_client.makeConfig(3001, {
+        'satiety': fake_client._fakeIndicator('satiety', 9750, 100, levels=levels)})
+    st.raidState = env.RaidState.NOT_ACTIVE
+    st.currency = {'satiety': 40}
+
+    def playerInfo(value):
+        st.playerInfo = fake_client.makePlayerInfo({'satiety': value})
+
+    playerInfo(6337.0)
+    auto = fresh(mod)
+    auto._step()
+    check(st.names() == ['activateItem'],
+          'just above the level point still gets fed (%r)' % (st.names(),))
+    amount = st.last('activateItem')[2]
+    check(amount == 16,
+          'tops up to the hold point (7875-6337)/100 = 15.4 -> 16 items (%r)'
+          % (amount,))
+    check(st.last('activateItem')[1] == 101, 'satiety item is used')
+
+    st.calls = []
+    playerInfo(9700.0)
+    auto = fresh(mod)
+    auto._step()
+    check('activateItem' not in st.names(),
+          'near the top of the level nothing is fed (%r)' % (st.names(),))
+
+    st.calls = []
+    playerInfo(8000.0)
+    auto = fresh(mod)
+    auto._step()
+    check('activateItem' not in st.names(),
+          'above the reserve nothing is fed (%r)' % (st.names(),))
+
+    st.calls = []
+    playerInfo(6800.0)
+    auto = fresh(mod)
+    auto._step()
+    check(st.names() == ['activateItem'],
+          'below the reserve feeding starts (%r)' % (st.names(),))
+
+    st.calls = []
+    playerInfo(6337.0)
+    auto = fresh(mod, feedReserve=1)
+    auto._step()
+    check(st.names() == [],
+          'with feedReserve=1 a value above the level start is left alone (%r)'
+          % (st.names(),))
+
+
+def test_hold_point_math():
+    env = setup()
+    import mod_nyPetRaid as mod
+    auto = fresh(mod)
+    check(auto._holdPoint(None, 6001, 9750) == 7875,
+          'default reserve is half of the level span (%r)'
+          % (auto._holdPoint(None, 6001, 9750),))
+    auto2 = fresh(mod, feedReserve=5000)
+    check(auto2._holdPoint(None, 6001, 9750) == 9750,
+          'reserve is capped by maxPoints (%r)' % (auto2._holdPoint(None, 6001, 9750),))
+    auto3 = fresh(mod, feedReserve=1)
+    check(auto3._holdPoint(None, 6001, 9750) == 6001,
+          'feedReserve=1 means the strict level point (%r)'
+          % (auto3._holdPoint(None, 6001, 9750),))
+    auto4 = fresh(mod)
+    check(auto4._holdPoint(None, 300, 0) == 375,
+          'no maxPoints -> quarter of the level point (%r)'
+          % (auto4._holdPoint(None, 300, 0),))
+
+def test_feeds_while_raid_is_active():
+    """The pet degrades during the raid: feeding must not wait for idle."""
+    env = setup()
+    import mod_nyPetRaid as mod
+    fake_client.makeConfig
+    st = fake_client.STATE
+    levels = [0, 1, 3001, 6001]
+    st.config = fake_client.makeConfig(6001, {
+        'satiety': fake_client._fakeIndicator('satiety', 9750, 3000, levels=levels)})
+    st.playerInfo = fake_client.makePlayerInfo({'satiety': 6337.5})
+    st.raidState = env.RaidState.ACTIVE
+    st.raidData = {'startTime': int(time.time()) - 60, 'duration': 18000,
+                   'componentIDs': [35, 38, 38]}
+    st.boostAmount = 0
+    st.currency = {'satiety': 13}
+    auto = fresh(mod)
+    auto._step()
+    check(st.names() == ['activateItem'],
+          'active raid + hungry pet -> feed (%r)' % (st.names(),))
+    check(st.last('activateItem')[1:] == (101, 1),
+          'one apple tops the pet above the reserve (%r)' % (st.last('activateItem'),))
+
+    # boost is spent once feeding is done
+    st.calls = []
+    st.playerInfo = fake_client.makePlayerInfo({'satiety': 9000.0})
+    st.boostAmount = 2
+    auto = fresh(mod)
+    auto._step()
+    check(st.names() == ['speedup'],
+          'active raid, pet is fine -> boost only (%r)' % (st.names(),))
+
+    # finished raid: reward first, but a hungry pet is fed too
+    st.calls = []
+    st.playerInfo = fake_client.makePlayerInfo({'satiety': 3100.0})
+    st.raidState = env.RaidState.FINISHED
+    auto = fresh(mod)
+    auto._step()
+    check(st.names() == ['activateItem'],
+          'finished raid with a hungry pet -> feed first (%r)' % (st.names(),))
+
+    # feeding off -> the raid still works
+    st.calls = []
+    st.raidState = env.RaidState.ACTIVE
+    auto = fresh(mod, feed=False)
+    auto._step()
+    check('activateItem' not in st.names(),
+          'feed=false disables feeding during the raid (%r)' % (st.names(),))
+
+
+def test_all_three_indicators_fed_in_one_tick():
+    """The economy bonus sums all indicators: never feed just one per tick."""
+    env = setup()
+    import mod_nyPetRaid as mod
+    fake_client.makeConfig
+    st = fake_client.STATE
+    levels = [0, 1, 3001, 6001]
+    st.config = fake_client.makeConfig(6001, {
+        'activity': fake_client._fakeIndicator('activity', 9750, 3000, levels=levels),
+        'food': fake_client._fakeIndicator('food', 9750, 3000, levels=levels),
+        'fun': fake_client._fakeIndicator('fun', 9750, 3000, levels=levels)})
+    st.playerInfo = fake_client.makePlayerInfo(
+        {'activity': 5716.8, 'food': 5508.06, 'fun': 5531.72})
+    st.raidState = env.RaidState.ACTIVE
+    st.raidData = {'startTime': int(time.time()) - 60, 'duration': 18000,
+                   'componentIDs': [35, 38, 38]}
+    st.boostAmount = 0
+    st.currency = {'activity': 13, 'food': 13, 'fun': 12}
+    auto = fresh(mod)
+    auto._step()
+    feeds = [c for c in st.calls if c[0] == 'activateItem']
+    items = sorted(c[1] for c in feeds)
+    check(items == [1, 2, 103],
+          'all three indicators get one item each in a single tick (%r)' % (st.calls,))
+    check(auto._waitUntil > time.time(),
+          'one batch sets a single cooldown after all three')
+    # the next tick must not repeat the same feeding
+    st.calls = []
+    auto._step()
+    check([c for c in st.calls if c[0] == 'activateItem'] == [],
+          'cooldown blocks a second batch (%r)' % (st.calls,))
 
 
 def main():

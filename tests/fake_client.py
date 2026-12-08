@@ -66,7 +66,8 @@ STATE = State()
 
 def _fakeIndicator(name, maxPoints=6000, scalePoint=100, itemId=None, levels=None):
     item = Bag(id=itemId if itemId is not None else {'satiety': 101, 'comfort': 102,
-                                                     'activity': 103}[name],
+                                                     'activity': 103,
+                                                     'food': 1, 'fun': 2}[name],
                scalePoint=scalePoint, dynCurrencyCode='ny_' + name, price=0,
                currency='gold')
     if levels is None:
