@@ -23,7 +23,7 @@ from helpers import dependency
 
 _MOD_DIR_NAME = 'ny.petraid'
 # ModsSettingsAPI replaces a stored template only when this number grows
-_TEMPLATE_VERSION = 7
+_TEMPLATE_VERSION = 8
 _CFG_REL = os.path.join('mods', 'configs', _MOD_DIR_NAME, 'config.json')
 _LOG_NAME = 'raccoon.log'
 _LOG_LIMIT = 2 * 1024 * 1024
@@ -208,7 +208,7 @@ class _AutoRaid(object):
         self._cfg = self._loadConfig()
         self._log = _Log(self._cfg)
         self._log.note('ny.petraid %s started, config keys: %s',
-                       '1.0.1', ', '.join(sorted(self._cfg.keys())))
+                       '1.0.2', ', '.join(sorted(self._cfg.keys())))
         if getattr(self, '_loadError', None):
             self._log.note('config.json not applied, defaults in use:\n%s',
                            self._loadError)
@@ -511,6 +511,15 @@ class _AutoRaid(object):
         if not cfg.get('sendRaid', True):
             self._skip('sendRaid is off: feeding and rewards only')
             return
+        # the panel writes the config file at once: honour what is on disk even
+        # if the in-memory copy is older
+        disk = self._loadConfig()
+        if not disk.get('sendRaid', True):
+            self._skip('sendRaid is off on disk: not sending')
+            cfg = disk
+            return
+        if disk.get('replaySlots') and disk.get('replaySlots') != cfg.get('replaySlots'):
+            cfg['replaySlots'] = disk['replaySlots']
         pick = self._pickReceipt(cfg, controller)
         if pick is None:
             self._skip('no affordable receipt')
@@ -1641,6 +1650,7 @@ class _Panel(object):
         self._owner = owner
         self._options = []
         self._baseline = None
+        self._applied = {}
         self._registered = False
 
     # ---- config --------------------------------------------------------
@@ -2027,6 +2037,7 @@ class _Panel(object):
                         'settingsVersion': _TEMPLATE_VERSION,
                         'enabled': bool(cfg.get('enabled', True)),
                         'column1': column1, 'column2': column2}
+            self._applied = {}
             self._baseline = {'enabled': bool(cfg.get('enabled', True)),
                               'feedPet': bool(cfg.get('feed', True)),
                               'takeReward': bool(cfg.get('receiveReward', True)),
@@ -2052,47 +2063,81 @@ class _Panel(object):
                                   traceback.format_exc())
 
     def _findSettings(self, args):
+        """Take every dict in the callback args, later ones win.
+
+        The API may pass the previous settings next to the new ones; reading
+        the first dict then applies the state from before the click.
+        """
+        merged = {}
         for value in args:
             if isinstance(value, dict):
-                return value
-        return {}
+                merged.update(value)
+        return merged
+
+    @staticmethod
+    def _asBool(value, default=False):
+        """True only for real true-ish values: bool('false') is True, which
+        silently turns panels into "always on"."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, long, float)):
+            return value != 0
+        if isinstance(value, basestring):
+            return value.strip().lower() in ('1', 'true', 'yes', 'on', 'y', 't')
+        if value is None:
+            return default
+        return bool(value)
 
     def _onChanged(self, *args):
         try:
             settings = self._findSettings(args)
             if not settings:
                 return
-            if self._baseline and all(settings.get(key) == value
-                                      for key, value in self._baseline.items()):
-                self._owner._log.debug('panel: initial settings push ignored')
+            self._owner._log.note('panel: raw settings=%r', settings)
+            applied = self._applied or dict(self._baseline or {})
+            if applied and all(settings.get(key) == value
+                               for key, value in applied.items()):
+                self._owner._log.debug('panel: settings unchanged, ignored')
                 return
             cfg = self._readConfig()
-            if 'enabled' in settings:
-                cfg['enabled'] = bool(settings['enabled'])
-            if 'modEnabled' in settings:
-                cfg['enabled'] = bool(settings['modEnabled'])
-            if 'feedPet' in settings:
-                cfg['feed'] = bool(settings['feedPet'])
-            if 'takeReward' in settings:
-                cfg['receiveReward'] = bool(settings['takeReward'])
-            if 'sendRaid' in settings:
-                cfg['sendRaid'] = bool(settings['sendRaid'])
-            if 'useBoosts' in settings:
-                cfg['speedup'] = bool(settings['useBoosts'])
+            changed = []
+            bools = (('enabled', 'enabled'), ('modEnabled', 'enabled'),
+                     ('feedPet', 'feed'), ('takeReward', 'receiveReward'),
+                     ('sendRaid', 'sendRaid'), ('useBoosts', 'speedup'))
+            for key, cfgKey in bools:
+                if key not in settings:
+                    continue
+                value = self._asBool(settings[key], bool(cfg.get(cfgKey, True)))
+                if applied and key in applied and applied[key] == settings[key] \
+                        and value == self._asBool(cfg.get(cfgKey, True)):
+                    continue
+                if bool(cfg.get(cfgKey, True)) != value:
+                    changed.append(cfgKey)
+                cfg[cfgKey] = value
             if 'repeatTimes' in settings:
                 try:
-                    cfg['repeatCount'] = max(0, int(settings['repeatTimes']))
+                    repeats = max(0, int(settings['repeatTimes']))
                 except (TypeError, ValueError):
-                    pass
+                    repeats = None
+                if repeats is not None and repeats != int(cfg.get('repeatCount', 0) or 0):
+                    cfg['repeatCount'] = repeats
+                    changed.append('repeatCount')
             if 'raidChoice' in settings:
                 try:
                     index = int(settings['raidChoice'])
                 except (TypeError, ValueError):
                     index = 0
                 if 0 <= index < len(self._options):
-                    cfg['replaySlots'] = list(self._options[index])
-                    cfg['recipePolicy'] = 'repeat'
-            self._owner._log.note('panel: settings -> %s',
+                    slots = list(self._options[index])
+                    if slots != list(cfg.get('replaySlots') or []):
+                        cfg['replaySlots'] = slots
+                        cfg['recipePolicy'] = 'repeat'
+                        changed.append('replaySlots')
+            self._applied = dict((key, settings.get(key)) for key in settings)
+            if not changed:
+                self._owner._log.note('panel: nothing to apply (values match config)')
+                return
+            self._owner._log.note('panel: applied %s -> %s', ', '.join(changed),
                                   dict((key, cfg.get(key)) for key in
                                        ('enabled', 'feed', 'receiveReward', 'sendRaid',
                                         'speedup', 'repeatCount', 'replaySlots')))

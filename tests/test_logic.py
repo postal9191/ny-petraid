@@ -1437,6 +1437,120 @@ def test_all_three_indicators_fed_in_one_tick():
           'cooldown blocks a second batch (%r)' % (st.calls,))
 
 
+def test_panel_settings_apply_immediately():
+    """The panel must switch sendRaid off at once, and never turn it back on."""
+    env = setup()
+    mod = import_mod()
+    st = env.state
+    st.config = fake_client.makeConfig(300, {
+        'satiety': fake_client._fakeIndicator('satiety', 6000, 100,
+                                             levels=[0, 1000, 2000, 3000])})
+    st.playerInfo = fake_client.makePlayerInfo({'satiety': 5000})
+    st.raidState = env.RaidState.NOT_ACTIVE
+    st.currency = {'satiety': 50}
+    st.components = {1: {'credits': 100}}
+    st.meta = {'disclosedReceipts': {'public': {
+        '9': {'slots': [1, 1, 1], 'rewards': [{'duration': 3600}], 'weight': 1.0}}},
+        'receiptLimits': {}, 'raidStatistics': {}}
+    env.inventory.update({'credits': 10 ** 7})
+    auto = fresh(mod, sendRaid=True)
+    panel = mod._Panel(auto)
+    panel._options = [[], [1, 1, 1]]
+    panel._baseline = {'enabled': True, 'feedPet': True, 'takeReward': True,
+                       'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+                       'raidChoice': 0}
+    panel._applied = {}
+
+    # 1. real bool from the flash
+    panel._onChanged({'enabled': True, 'feedPet': True, 'takeReward': True,
+                      'sendRaid': False, 'useBoosts': True, 'repeatTimes': 0,
+                      'raidChoice': 1})
+    check(panel._readConfig()['sendRaid'] is False,
+          'unchecked box is written to the config at once (%r)'
+          % (panel._readConfig()['sendRaid'],))
+    check(panel._readConfig()['replaySlots'] == [1, 1, 1],
+          'the chosen raid is saved too')
+
+    # 2. the mod follows the config on the next tick, no restart
+    auto._cfg = panel._readConfig()
+    st.calls = []
+    auto._step()
+    check('start' not in st.names(),
+          'after unchecking, no raid is sent (%r)' % (st.names(),))
+
+    # 3. a string from the flash must not be read as true
+    panel._onChanged({'enabled': True, 'feedPet': True, 'takeReward': True,
+                      'sendRaid': 'false', 'useBoosts': True, 'repeatTimes': 0,
+                      'raidChoice': 1})
+    check(panel._readConfig()['sendRaid'] is False,
+          "'false' as a string stays false (%r)" % (panel._readConfig()['sendRaid'],))
+
+    # 4. the same push again is a no-op, not a rewrite
+    panel._onChanged({'enabled': True, 'feedPet': True, 'takeReward': True,
+                      'sendRaid': 'false', 'useBoosts': True, 'repeatTimes': 0,
+                      'raidChoice': 1})
+    check(panel._readConfig()['sendRaid'] is False, 'a repeated push keeps the value')
+
+    # 5. a real re-enable works right away
+    panel._onChanged({'enabled': True, 'feedPet': True, 'takeReward': True,
+                      'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+                      'raidChoice': 1})
+    check(panel._readConfig()['sendRaid'] is True, 're-enabling works at once')
+    auto._cfg = panel._readConfig()
+    st.calls = []
+    auto._step()
+    check('start' in st.names(),
+          'after enabling, the raid is sent on the next tick (%r)' % (st.names(),))
+
+
+
+
+def test_panel_payload_shapes():
+    """Whatever shape the API passes, the checkbox state must win."""
+    env = setup()
+    mod = import_mod()
+    st = env.state
+    st.config = fake_client.makeConfig(300, {
+        'satiety': fake_client._fakeIndicator('satiety', 6000, 100,
+                                             levels=[0, 1000, 2000, 3000])})
+    st.playerInfo = fake_client.makePlayerInfo({'satiety': 5000})
+    st.raidState = env.RaidState.NOT_ACTIVE
+    st.currency = {'satiety': 50}
+    auto = fresh(mod, sendRaid=True)
+    panel = mod._Panel(auto)
+    panel._options = [[], [1, 1, 1]]
+    panel._baseline = {'enabled': True, 'feedPet': True, 'takeReward': True,
+                       'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+                       'raidChoice': 0}
+    panel._applied = {}
+    # the API passes the old settings dict first and the new one second
+    oldbox = {'enabled': True, 'feedPet': True, 'takeReward': True,
+              'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0, 'raidChoice': 1}
+    newbox = dict(oldbox, sendRaid=False)
+    panel._onChanged(oldbox, newbox)
+    check(panel._readConfig()['sendRaid'] is False,
+          'the newer dict wins over the older one (%r)' % (panel._readConfig()['sendRaid'],))
+
+    # the API passes the linkage string first
+    panel._onChanged('ny.petraid', dict(newbox, sendRaid=False))
+    check(panel._readConfig()['sendRaid'] is False, 'linkage first still works')
+
+    # an empty or broken payload must not touch the config
+    panel._onChanged('ny.petraid')
+    panel._onChanged(None, 'nope')
+    check(panel._readConfig()['sendRaid'] is False,
+          'a payload without values changes nothing')
+
+    # numbers and strings are accepted for the checkboxes
+    panel._onChanged(dict(newbox, sendRaid=0, useBoosts=1, feedPet='true',
+                          takeReward='false'))
+    cfg = panel._readConfig()
+    check(cfg['sendRaid'] is False, '0 keeps sendRaid off (%r)' % (cfg['sendRaid'],))
+    check(cfg['receiveReward'] is False, "'false' turns rewards off (%r)'"
+          % (cfg['receiveReward'],))
+    check(cfg['speedup'] is True, '1 turns boosts on (%r)' % (cfg['speedup'],))
+
+
 def main():
     tests = [value for name, value in sorted(globals().items()) if name.startswith('test_')]
     for test in tests:
