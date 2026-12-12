@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Build the .mtmod archive: compile py2.7 sources, ship only pyc, ZIP_STORED."""
-import compileall
+import py_compile
+import xml.etree.ElementTree as ET
 import os
 import shutil
 import sys
@@ -8,7 +9,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, 'build')
-VERSION = os.environ.get('VER', '1.0.0')
+VERSION = ET.parse(os.path.join(HERE, 'meta.xml')).findtext('version')
 OUT_NAME = os.environ.get('OUT_NAME', 'ny.petraid')
 ARCHIVE = os.path.join(HERE, '%s_%s.mtmod' % (OUT_NAME, VERSION))
 
@@ -23,8 +24,8 @@ def main():
         for name in files:
             if name.endswith('.py'):
                 path = os.path.join(root, name)
-                if not compileall.compile_file(path, quiet=1):
-                    raise SystemExit('compile failed: %s' % path)
+                virtual = os.path.relpath(path, BUILD).replace(os.sep, '/')
+                py_compile.compile(path, dfile=virtual, doraise=True)
                 os.remove(path)
 
     if os.path.isfile(ARCHIVE):

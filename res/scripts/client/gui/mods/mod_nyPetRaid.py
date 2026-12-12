@@ -23,7 +23,7 @@ from helpers import dependency
 
 _MOD_DIR_NAME = 'ny.petraid'
 # ModsSettingsAPI replaces a stored template only when this number grows
-_TEMPLATE_VERSION = 8
+_TEMPLATE_VERSION = 9
 _CFG_REL = os.path.join('mods', 'configs', _MOD_DIR_NAME, 'config.json')
 _LOG_NAME = 'raccoon.log'
 _LOG_LIMIT = 2 * 1024 * 1024
@@ -34,6 +34,8 @@ _DEFAULTS = {
     'feed': True,
     'receiveReward': True,
     'speedup': True,
+    'autoExchange': False,  # 1000 mandarins for one coin
+    'autoSpin': False,      # use all available machine coins
     'speedupBurst': 5,
     'recipePolicy': 'preset',
     'sendRaid': True,
@@ -187,6 +189,9 @@ class _AutoRaid(object):
         self._cfg = dict(_DEFAULTS)
         self._log = None
         self._tickID = None
+        self._machineJob = None
+        self._machineRetry = 0
+        self._requestToken = None
         self._waitUntil = 0.0
         self._pending = None
         self._pendingSince = 0.0
@@ -208,7 +213,7 @@ class _AutoRaid(object):
         self._cfg = self._loadConfig()
         self._log = _Log(self._cfg)
         self._log.note('ny.petraid %s started, config keys: %s',
-                       '1.0.2', ', '.join(sorted(self._cfg.keys())))
+                       '1.1.0', ', '.join(sorted(self._cfg.keys())))
         if getattr(self, '_loadError', None):
             self._log.note('config.json not applied, defaults in use:\n%s',
                            self._loadError)
@@ -228,6 +233,7 @@ class _AutoRaid(object):
         self._modsList = _ModsListEntry(self)
         BigWorld.callback(40.0, self._panel.tryRegister)
         self._schedule(25.0)
+        BigWorld.callback(26.0, self._machineTick)
 
     def _configPath(self):
         return os.path.join(_game_root(), _CFG_REL)
@@ -315,6 +321,125 @@ class _AutoRaid(object):
             delay = 60
         self._schedule(delay)
 
+    # The garage and the machine view share the same event currency cache.
+    # Keep one timer, independent of raid cooldowns and the sendRaid switch.
+    def _machineTick(self):
+        try:
+            self._maybeReloadConfig()
+            self._machineStep()
+        except Exception:
+            self._machineRetry = time.time() + 300
+            self._log.note('machine: local failure, pause 300s:\n%s', traceback.format_exc())
+        finally:
+            BigWorld.callback(3.0, self._machineTick)
+
+    def _machineStep(self):
+        now = time.time()
+        if now < self._machineRetry or self._pending:
+            return
+        if not any(_Panel._asBool(self._cfg.get(key)) for key in ('autoExchange', 'autoSpin')):
+            return
+        player = BigWorld.player()
+        if player is None or not hasattr(player, 'nyTamagotchiRaid'):
+            return
+        from skeletons.gui.shared import IItemsCache
+        cache = dependency.instance(IItemsCache)
+        if not cache.isSynced():
+            return
+        from new_year.helpers.server_settings import getNewYearMachineConfig
+        from new_year.skeletons.new_year import INewYearCurrencyController, INewYearSurpriseMachine
+        from new_year.gui.shared.ny_machine_helper import getMachineLootboxToken
+        config = getNewYearMachineConfig()
+        if not config or not config.isEnabled():
+            return
+        machine = dependency.instance(INewYearSurpriseMachine)
+        if machine.isMachineBusy or machine.isMachineActivated:
+            return
+        currency = dependency.instance(INewYearCurrencyController)
+        fruit, coins = currency.getMandarinTokenCount, currency.getGiftMachineTokenCount
+        token = getMachineLootboxToken()
+        if not token or fruit is None or coins is None or fruit < 0 or coins < 0:
+            return
+        if self._machineJob:
+            job = self._machineJob
+            if job['token'] != token:
+                return
+            if not job['ack']:
+                if now - job['sent'] > 180 and not job.get('warned'):
+                    job['warned'] = True
+                    self._log.note('machine: no reply, paused until confirmation or restart')
+                return
+            # A successful reply can precede the inventory update by several ticks.
+            if job['op'] == 'exchange':
+                if coins <= job['coins'] or fruit > job['fruit'] - 1000:
+                    return
+            elif coins == job['coins'] and not job.get('refund'):
+                return
+            self._machineJob = None
+            self._log.note('machine: synced mandarins=%s coins=%s', fruit, coins)
+        if not coins and fruit < 1000:
+            return
+        # Re-read the switches immediately before spending. A missing or broken
+        # config must never opt the player in.
+        import json
+        with open(self._configPath(), 'r') as fh:
+            disk = json.load(fh)
+        if not _Panel._asBool(disk.get('enabled', True)):
+            return
+        if coins and _Panel._asBool(disk.get('autoSpin')):
+            from gui.shared.gui_items.processors.loot_boxes import LootBoxOpenProcessor
+            from lootboxes_common import makeLootboxID
+            box = cache.items.tokens.getLootBoxByID(makeLootboxID(token))
+            if box is None:
+                return
+            op, processor = 'spin', LootBoxOpenProcessor(box, 1)
+        elif fruit >= 1000 and _Panel._asBool(disk.get('autoExchange')):
+            if not machine.canBuyCoin or config.getCoinPrice() != 1000:
+                self._skip('machine: exchange locked or price differs from 1000')
+                return
+            from new_year.gui.shared.gui_items.processors.ny_processor import BuyMachineCoinsProcessor
+            op, processor = 'exchange', BuyMachineCoinsProcessor(1)
+        else:
+            return
+        from adisp import adisp_process
+        job = dict(op=op, fruit=fruit, coins=coins, sent=now, token=token, ack=False)
+        self._machineJob = job
+        self._log.note('machine: %s mandarins=%s coins=%s', op, fruit, coins)
+
+        @adisp_process
+        def request():
+            try:
+                result = yield processor.request()
+            except Exception:
+                self._machineFailed(job, traceback.format_exc())
+                return
+            if self._machineJob is not job:
+                return
+            if not result or not result.success:
+                self._machineFailed(job, _short(result))
+                return
+            job['ack'] = True
+            data = getattr(result, 'auxData', None) or {}
+            rewards = data.get('bonus', []) if isinstance(data, dict) else []
+            self._log.note('machine: %s ok bonus=%s', op, _short(rewards, 2000))
+            # A reward of the same coin can leave the balance unchanged.
+            if op == 'spin':
+                for bonus in rewards or []:
+                    if isinstance(bonus, dict):
+                        award = (bonus.get('tokens') or {}).get(token)
+                        if isinstance(award, dict) and award.get('count', 0) > 0:
+                            job['refund'] = True
+        try:
+            request()
+        except Exception:
+            self._machineFailed(job, traceback.format_exc())
+
+    def _machineFailed(self, job, reason):
+        if self._machineJob is job and not job['ack']:
+            self._machineJob = None
+            self._machineRetry = time.time() + 300
+            self._log.note('machine: %s failed, pause 300s: %s', job['op'], reason)
+
     def _safeStep(self):
         try:
             self._step()
@@ -339,6 +464,7 @@ class _AutoRaid(object):
         if self._pending:
             if time.time() - self._pendingSince > 180:
                 self._log.note('pending %s timed out, clearing', self._pending)
+                self._requestToken = None
                 self._pending = None
                 self._pendingSince = 0.0
             else:
@@ -540,17 +666,9 @@ class _AutoRaid(object):
                        '(mixed)' if receiptId == 'mixed' else receiptId,
                        list(slots), '%ss' % duration if duration else 'n/a', gold)
         logStr = self._petLog(provider)
-        self._pending = 'start'
-        self._pendingSince = time.time()
         self._lastStart = (receiptId, list(slots), duration)
-        try:
-            processor.startTamagotchiRaid(list(slots), logStr,
-                                          self._makeCallback('start'))
-        except Exception:
-            self._pending = None
-            self._pendingSince = 0.0
-            self._waitUntil = time.time() + 300
-            self._log.note('start failed locally:\n%s', traceback.format_exc())
+        self._cmd('start', lambda callback: processor.startTamagotchiRaid(
+            list(slots), logStr, callback))
 
     # ---- pet needs -----------------------------------------------------
 
@@ -1384,18 +1502,26 @@ class _AutoRaid(object):
         try:
             fn(self._makeCallback(name))
         except Exception:
+            self._requestToken = None
             self._pending = None
+            self._pendingSince = 0.0
+            self._waitUntil = time.time() + 300
             self._log.note('%s failed locally:\n%s', name, traceback.format_exc())
 
     def _makeCallback(self, name):
+        token = self._requestToken = object()
 
-        def callback(resultID=0, errorStr='', ext=None):
+        def callback(resultID=None, errorStr='', ext=None):
+            if token is not self._requestToken:
+                return
+            self._requestToken = None
+            success = resultID == 0 and not errorStr
             self._pending = None
             self._pendingSince = 0.0
             backoff = self._intCfg('commandCooldown', 45, 1)
-            if errorStr:
+            if not success:
                 for marker, delay in _ERROR_BACKOFF.items():
-                    if marker in str(errorStr):
+                    if marker in (errorStr or ''):
                         backoff = delay
                         break
                 self._log.note('%s rejected: result=%s err=%r', name, resultID, errorStr)
@@ -1403,7 +1529,7 @@ class _AutoRaid(object):
                 self._log.note('%s ok: result=%s ext=%s', name, resultID, _short(ext))
                 if name == 'receive':
                     self._logReward(ext, resultID)
-                    self._notify(u'вРотЕнот: награда получена, отправляю следующий поход')
+                    self._notify(u'вРотЕнот: награда получена')
                 elif name == 'start':
                     receipt, startedSlots, _ = self._lastStart or (None, None, None)
                     if receipt == 'repeat' and startedSlots:
@@ -1416,9 +1542,9 @@ class _AutoRaid(object):
             self._log.debug('callback %s: backoff %.0fs (error=%r)', name, backoff,
                             errorStr)
             self._waitUntil = time.time() + backoff
-            if name == 'speedup' and not errorStr:
+            if name == 'speedup' and success:
                 self._countBoost()
-            if name == 'speedup' and not errorStr and self._burstLeft > 1:
+            if name == 'speedup' and success and self._burstLeft > 1:
                 self._burstLeft -= 1
                 self._waitUntil = time.time() + 1.5
                 self._log.note('speedup queue: %d left', self._burstLeft)
@@ -2022,6 +2148,11 @@ class _Panel(object):
                 templates.createCheckbox(
                     u'Использовать бусты', 'useBoosts',
                     bool(cfg.get('speedup', True))),
+                templates.createCheckbox(
+                    u'Обменивать мандаринки на монеты', 'autoExchange',
+                    self._asBool(cfg.get('autoExchange'))),
+                templates.createCheckbox(
+                    u'Крутить автомат', 'autoSpin', self._asBool(cfg.get('autoSpin'))),
             ]
             repeatCount = int(cfg.get('repeatCount', 0) or 0)
             column2 = [
@@ -2043,6 +2174,8 @@ class _Panel(object):
                               'takeReward': bool(cfg.get('receiveReward', True)),
                               'sendRaid': bool(cfg.get('sendRaid', True)),
                               'useBoosts': bool(cfg.get('speedup', True)),
+                              'autoExchange': self._asBool(cfg.get('autoExchange')),
+                              'autoSpin': self._asBool(cfg.get('autoSpin')),
                               'repeatTimes': repeatCount,
                               'raidChoice': selected}
             self._owner._log.debug('panel: template version=%s baseline=%s',
@@ -2103,15 +2236,16 @@ class _Panel(object):
             changed = []
             bools = (('enabled', 'enabled'), ('modEnabled', 'enabled'),
                      ('feedPet', 'feed'), ('takeReward', 'receiveReward'),
-                     ('sendRaid', 'sendRaid'), ('useBoosts', 'speedup'))
+                     ('sendRaid', 'sendRaid'), ('useBoosts', 'speedup'),
+                     ('autoExchange', 'autoExchange'), ('autoSpin', 'autoSpin'))
             for key, cfgKey in bools:
                 if key not in settings:
                     continue
-                value = self._asBool(settings[key], bool(cfg.get(cfgKey, True)))
+                value = self._asBool(settings[key], bool(cfg.get(cfgKey, _DEFAULTS[cfgKey])))
                 if applied and key in applied and applied[key] == settings[key] \
-                        and value == self._asBool(cfg.get(cfgKey, True)):
+                        and value == self._asBool(cfg.get(cfgKey, _DEFAULTS[cfgKey])):
                     continue
-                if bool(cfg.get(cfgKey, True)) != value:
+                if bool(cfg.get(cfgKey, _DEFAULTS[cfgKey])) != value:
                     changed.append(cfgKey)
                 cfg[cfgKey] = value
             if 'repeatTimes' in settings:
@@ -2140,8 +2274,10 @@ class _Panel(object):
             self._owner._log.note('panel: applied %s -> %s', ', '.join(changed),
                                   dict((key, cfg.get(key)) for key in
                                        ('enabled', 'feed', 'receiveReward', 'sendRaid',
-                                        'speedup', 'repeatCount', 'replaySlots')))
+                                        'speedup', 'autoExchange', 'autoSpin',
+                                        'repeatCount', 'replaySlots')))
             self._writeConfig(cfg)
+            self._owner._maybeReloadConfig()
         except Exception:
             self._owner._log.note('panel: change handler failed:\n%s',
                                   traceback.format_exc())

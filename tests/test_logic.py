@@ -1551,6 +1551,154 @@ def test_panel_payload_shapes():
     check(cfg['speedup'] is True, '1 turns boosts on (%r)' % (cfg['speedup'],))
 
 
+def test_command_identity_and_result():
+    setup()
+    mod = import_mod()
+    auto = fresh(mod, sendRaid=False)
+    auto._lastStart = ('repeat', [4, 8, 35], None)
+    notes, replies = [], []
+    auto._notify = notes.append
+    auto._cmd('start', replies.append)
+    replies[0](-1, '', None)
+    check(not auto._replay and not notes, 'negative result with empty text is failure')
+    auto._cmd('start', replies.append)
+    replies[0](0, '', None)
+    check(auto._pending == 'start' and not notes, 'stale reply cannot clear newer start')
+    replies[1](0, '', None)
+    replies[1](0, '', None)
+    check(auto._replay['done'] == 1, 'duplicate success counted only once')
+    auto._cmd('receive', replies.append)
+    replies[-1](0, '', {})
+    check(notes[-1] == u'вРотЕнот: награда получена', 'no promise to send another raid')
+    auto._cmd('speedup', lambda cb: 1 / 0)
+    check(not auto._pending and auto._waitUntil > time.time() + 290, 'local error backoff')
+
+
+def _machineSetup(fruit, coins, exchange=True, spin=True):
+    st = setup().state
+    mod = import_mod()
+    auto = fresh(mod, sendRaid=False, autoExchange=exchange, autoSpin=spin)
+    mod._Panel(auto)._writeConfig(auto._cfg)
+    bag, module = fake_client.Bag, fake_client._module
+    for base in ('gui', 'new_year.gui'):
+        for suffix in ('', '.shared', '.shared.gui_items', '.shared.gui_items.processors'):
+            module(base + suffix)
+    m = bag(getMandarinTokenCount=fruit, getGiftMachineTokenCount=coins,
+            canBuyCoin=True, isMachineBusy=False, isMachineActivated=False,
+            price=1000, active=True, calls=[], waiting=[], box=object())
+    sk = sys.modules['new_year.skeletons.new_year']
+    sk.INewYearCurrencyController = sk.INewYearSurpriseMachine = 'machine'
+    previous = mod.dependency.instance
+    cache = previous('IItemsCache')
+    cache.items = bag(tokens=bag(getLootBoxByID=lambda i: m.box if i == 42 else None))
+    mod.dependency.instance = lambda key: m if key == 'machine' else previous(key)
+    sys.modules['new_year.helpers.server_settings'].getNewYearMachineConfig = lambda: bag(
+        isEnabled=lambda: m.active, getCoinPrice=lambda: m.price)
+    module('new_year.gui.shared.ny_machine_helper', getMachineLootboxToken=lambda: 'coin')
+    module('lootboxes_common', makeLootboxID=lambda t: 42 if t == 'coin' else None)
+
+    def processor(op, count):
+        def request():
+            m.calls.append((op, count))
+        return bag(request=request)
+
+    def adisp(fn):
+        def start():
+            gen = fn()
+            next(gen)
+            m.waiting.append(gen)
+        return start
+
+    def resolve(ok=True, bonus=None):
+        try:
+            m.waiting.pop(0).send(bag(success=ok, auxData={'bonus': bonus or []}))
+        except StopIteration:
+            pass
+    m.resolve = resolve
+    module('adisp', adisp_process=adisp)
+    module('new_year.gui.shared.gui_items.processors.ny_processor',
+           BuyMachineCoinsProcessor=lambda n: processor('exchange', n))
+    module('gui.shared.gui_items.processors.loot_boxes',
+           LootBoxOpenProcessor=lambda box, n: processor('spin' if box is m.box else 'bad', n))
+    return auto, m, st
+
+
+def test_machine_cycle():
+    auto, m, st = _machineSetup(999, 0)
+    auto._machineTick()
+    check(not m.calls and st.last('callback')[1] == 3.0, '999 waits and reschedules')
+    m.getMandarinTokenCount = 3500
+    for n in range(3):
+        auto._machineStep()
+        auto._machineStep()
+        check(m.calls == [('exchange', 1), ('spin', 1)] * n + [('exchange', 1)],
+              'one exchange before reply')
+        m.resolve()
+        auto._machineStep()
+        m.getGiftMachineTokenCount += 1
+        auto._machineStep()
+        check(not m.waiting, 'waits for both balances after purchase')
+        m.getMandarinTokenCount -= 1000
+        auto._machineStep()
+        m.resolve()
+        auto._machineStep()
+        check(not m.waiting, 'no duplicate spin on stale balance')
+        m.getGiftMachineTokenCount -= 1
+    auto._machineStep()
+    check(m.calls == [('exchange', 1), ('spin', 1)] * 3 and not m.waiting,
+          '3500 -> three exchanges, three spins, 500 left')
+
+
+def test_machine_guards():
+    auto, m, st = _machineSetup(1000, 0)
+    for key, value in [('active', False), ('price', 999), ('price', 1001),
+                       ('canBuyCoin', False), ('isMachineBusy', True), ('isMachineActivated', True)]:
+        old = getattr(m, key)
+        setattr(m, key, value)
+        auto._machineStep()
+        setattr(m, key, old)
+    st.synced = False
+    auto._machineStep()
+    st.synced = True
+    mod = import_mod()
+    player = mod.BigWorld.player
+    try:
+        mod.BigWorld.player = lambda: None
+        auto._machineStep()
+    finally:
+        mod.BigWorld.player = player
+    check(not m.calls, 'no spending outside garage, at other rates or while locked')
+    auto._machineStep()
+    check(m.calls == [('exchange', 1)], 'exactly 1000 can be exchanged')
+    m.resolve(False)
+    auto._machineStep()
+    check(len(m.calls) == 1 and auto._machineRetry > time.time(), 'server refusal pauses')
+
+
+def test_machine_independent_switches():
+    auto, m, st = _machineSetup(1000, 2, False, True)
+    auto._machineStep()
+    m.resolve(True, [{'tokens': {'coin': {'count': 1}}}])
+    for n in (2, 1):
+        auto._machineStep()
+        m.resolve()
+        m.getGiftMachineTokenCount -= 1
+    auto._machineStep()
+    check(m.calls == [('spin', 1)] * 3, 'existing and refunded coins only')
+    auto, m, st = _machineSetup(1000, 2, True, False)
+    auto._machineStep()
+    check(m.calls == [('exchange', 1)], 'exchange only')
+    auto, m, st = _machineSetup(1000, 1)
+    panel = import_mod()._Panel(auto)
+    panel._onChanged(dict(autoExchange=False, autoSpin=False))
+    auto._machineStep()
+    check(not m.calls, 'on-disk stop effective immediately')
+    panel._onChanged(dict(autoExchange=True, autoSpin=True))
+    saved = panel._readConfig()
+    check(saved['autoExchange'] and saved['autoSpin'] and not saved['sendRaid'],
+          'machine panel flags independent from raid switch')
+
+
 def main():
     tests = [value for name, value in sorted(globals().items()) if name.startswith('test_')]
     for test in tests:
