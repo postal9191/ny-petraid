@@ -1699,6 +1699,137 @@ def test_machine_independent_switches():
           'machine panel flags independent from raid switch')
 
 
+class _FakeEvent(object):
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def __isub__(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+        return self
+
+    def __call__(self, *args):
+        for handler in list(self.handlers):
+            handler(*args)
+
+
+class _StoredSettingsApi(object):
+    """Mirrors izeberg ModsSettingsAPI: the stored page is replaced only
+    when settingsVersion grows (api.py:compareTemplates)."""
+
+    def __init__(self):
+        self.stored = {}
+        self.settings = {}
+        self.onWindowOpened = _FakeEvent()
+        self.onSettingsChanged = _FakeEvent()
+        self.pushes = 0
+
+    def setModTemplate(self, linkage, template, callback=None, buttonHandler=None):
+        self.pushes += 1
+        old = self.stored.get(linkage)
+        if old is None or template.get('settingsVersion') > old.get('settingsVersion'):
+            self.stored[linkage] = template
+            self.settings[linkage] = {}
+        if callback is not None:
+            self.onSettingsChanged += callback
+        return self.settings.get(linkage)
+
+
+def _live_panel_stub(api):
+    class Templates(object):
+        def __getattr__(self, name):
+            if name.startswith('create'):
+                return lambda *a, **kw: {'type': name, 'args': a, 'kwargs': kw}
+            raise AttributeError(name)
+
+    fake = types.ModuleType('gui.modsSettingsApi')
+    fake.templates = Templates()
+    fake.g_modsSettingsApi = api
+    gui = types.ModuleType('gui')
+    gui.modsSettingsApi = fake
+    sys.modules['gui'] = gui
+    sys.modules['gui.modsSettingsApi'] = fake
+
+
+def _radio_labels(template):
+    for control in template.get('column2') or []:
+        if control.get('type') == 'createRadioButtonGroup':
+            return list(control['args'][2])
+    return []
+
+
+def test_panel_refreshes_live_history_on_open():
+    """The page must not freeze on the first launch's history."""
+    env = setup()
+    mod = import_mod()
+    st = _receiptSetup(env)
+    now = int(time.time())
+    st.meta['raidStatistics'] = {
+        '0': {'components': [1, 2, 3], 'startTime': now - 4 * 86400,
+              'bonus': {'credits': 15000}}}
+    st.raidData = {}
+    auto = fresh(mod)
+    folder = os.path.dirname(auto._log.path)
+    row = {'at': '2026-12-12 19:28:00', 'result': 0, 'receipt': None,
+           'slots': [1, 2, 3], 'duration': 8000, 'bonus': []}
+    fh = open(os.path.join(folder, 'raccoon-rewards.jsonl'), 'wb')
+    try:
+        fh.write(json.dumps(row) + '\n')
+    finally:
+        fh.close()
+    api = _StoredSettingsApi()
+    _live_panel_stub(api)
+    try:
+        panel = mod._Panel(auto)
+        panel.tryRegister(attempt=6)
+        first = api.stored.get('ny.petraid')
+        check(first is not None, 'page registered')
+        check(first['settingsVersion'] > 9,
+              'settingsVersion is no longer the frozen 9 (%r)'
+              % (first.get('settingsVersion'),))
+        check(len(_radio_labels(first)) == 3, 'only old history is listed yet (%r)'
+              % (_radio_labels(first),))
+        check(api.onWindowOpened.handlers == [panel._onWindowOpened],
+              'window-open hook installed (%r)' % (api.onWindowOpened.handlers,))
+
+        # the player starts a raid while the client is running
+        st.meta['raidStatistics']['1'] = {
+            'components': [4, 5, 6], 'startTime': now - 5,
+            'bonus': {'freeXP': 50000}}
+        st.raidData = {'state': 0, 'startTime': now - 5, 'duration': 12000,
+                       'componentIDs': [4, 5, 6]}
+        api.onWindowOpened()
+        second = api.stored.get('ny.petraid')
+        labels = _radio_labels(second)
+        check(second is not first, 'stored page replaced with fresh history')
+        check(second['settingsVersion'] > first['settingsVersion'],
+              'settingsVersion grows on refresh (%r > %r)'
+              % (second['settingsVersion'], first['settingsVersion']))
+        check(any(u'идёт сейчас' in text for text in labels),
+              'running raid is offered as the newest entry (%r)' % (labels,))
+        check(len(labels) == 4, 'new raid is listed too (%r)' % (labels,))
+        pushes = api.pushes
+        api.onWindowOpened()
+        check(api.pushes == pushes, 'unchanged page is not pushed twice')
+        check(len(api.onSettingsChanged.handlers) == 1,
+              'change callback stays subscribed once (%d)'
+              % len(api.onSettingsChanged.handlers))
+        # the choice behind the fresh entry still maps to its slots
+        panel._onChanged({'raidChoice': 1, 'repeatTimes': 0,
+                          'sendRaid': True, 'feedPet': True,
+                          'takeReward': True, 'useBoosts': True,
+                          'enabled': True})
+        check(panel._readConfig()['replaySlots'] == [4, 5, 6],
+              'new entry maps to its slots (%r)'
+              % (panel._readConfig().get('replaySlots'),))
+    finally:
+        _panel_unstub()
+
+
 def main():
     tests = [value for name, value in sorted(globals().items()) if name.startswith('test_')]
     for test in tests:

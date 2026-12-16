@@ -22,7 +22,8 @@ import BigWorld
 from helpers import dependency
 
 _MOD_DIR_NAME = 'ny.petraid'
-# ModsSettingsAPI replaces a stored template only when this number grows
+# Base of the settings-page version: ModsSettingsAPI replaces a stored page
+# only when this number grows, so the pushed value adds the current timestamp.
 _TEMPLATE_VERSION = 9
 _CFG_REL = os.path.join('mods', 'configs', _MOD_DIR_NAME, 'config.json')
 _LOG_NAME = 'raccoon.log'
@@ -213,7 +214,7 @@ class _AutoRaid(object):
         self._cfg = self._loadConfig()
         self._log = _Log(self._cfg)
         self._log.note('ny.petraid %s started, config keys: %s',
-                       '1.1.0', ', '.join(sorted(self._cfg.keys())))
+                       '1.1.1', ', '.join(sorted(self._cfg.keys())))
         if getattr(self, '_loadError', None):
             self._log.note('config.json not applied, defaults in use:\n%s',
                            self._loadError)
@@ -1778,6 +1779,9 @@ class _Panel(object):
         self._baseline = None
         self._applied = {}
         self._registered = False
+        self._lastKey = None
+        self._lastVersion = 0
+        self._openHooked = False
 
     # ---- config --------------------------------------------------------
 
@@ -1913,13 +1917,15 @@ class _Panel(object):
         except Exception:
             return u''
 
-    def _entryShort(self, when, bonus, duration, slots):
+    def _entryShort(self, when, bonus, duration, slots, current=False):
         stamp = time.strftime('%d.%m %H:%M', time.localtime(when)) if when else u'--'
         tail = self._bonusText(bonus) or self._slotsShort(slots) or u'награда ?'
         hours = u'%d ч' % int(duration // 3600) if duration else u''
         parts = [stamp, u'+' + tail]
         if hours:
             parts.append(hours)
+        if current:
+            parts.append(u'идёт сейчас')
         return u' · '.join(parts)
 
     def _entryLabel(self, when, slots, duration, bonus):
@@ -2013,15 +2019,33 @@ class _Panel(object):
         except Exception:
             return {}
 
+    def _currentRaid(self):
+        """The raid that is running right now: the freshest parameters."""
+        try:
+            from new_year.skeletons.new_year import INewYearTamagotchiController
+            controller = dependency.instance(INewYearTamagotchiController)
+            data = controller.getRaidData() or {}
+            slots = data.get('componentIDs') or []
+            if len(slots) != 3:
+                return None
+            return {'when': int(data.get('startTime') or 0) or int(time.time()),
+                    'slots': [int(x) for x in slots],
+                    'duration': int(data.get('duration') or 0),
+                    'bonus': {}, 'current': True}
+        except Exception:
+            return None
+
     def _history(self):
         """Newest first: rewards log entries plus server raid statistics."""
         merged = self._rewardsLog()
+        current = self._currentRaid()
+        if current:
+            merged.append(current)
         meta = self._liveMeta()
         if meta.get('raidStatistics'):
             merged.extend(self._statsEntries({'raid_meta': meta}))
             self._owner._log.debug('panel: live raidStatistics entries=%d',
                                    len(meta.get('raidStatistics') or {}))
-            merged = merged + []
         try:
             import json
             folder = os.path.dirname(self._owner._log.path) \
@@ -2097,6 +2121,117 @@ class _Panel(object):
 
     # ---- registration --------------------------------------------------
 
+    def _buildTemplate(self):
+        """Fresh settings page from the live raid data and current config."""
+        from gui.modsSettingsApi import templates
+        cfg = self._readConfig()
+        history = self._history()
+        options = [u'Авто — повторять последний поход']
+        self._options = [[]]
+        try:
+            current = [int(x) for x in (cfg.get('replaySlots') or [])]
+        except (TypeError, ValueError):
+            current = []
+        selected = 0
+        for item in history[:5]:
+            options.append(self._entryShort(item['when'], item['bonus'],
+                                            item['duration'], item['slots'],
+                                            item.get('current')))
+            self._options.append(list(item['slots']))
+            if current and sorted(current) == sorted(item['slots']):
+                selected = len(self._options) - 1
+        try:
+            status = self._owner._statusShort()
+            self._owner._log.debug('panel: status=%s', status)
+        except Exception:
+            status = u'нет данных'
+            self._owner._log.debug('panel: status build failed:\n%s',
+                                   traceback.format_exc())
+        column1 = [
+            templates.createCheckbox(
+                u'Кормить енота', 'feedPet', bool(cfg.get('feed', True))),
+            templates.createCheckbox(
+                u'Забирать награду', 'takeReward',
+                bool(cfg.get('receiveReward', True))),
+            templates.createCheckbox(
+                u'Отправлять в поход', 'sendRaid',
+                bool(cfg.get('sendRaid', True))),
+            templates.createCheckbox(
+                u'Использовать бусты', 'useBoosts',
+                bool(cfg.get('speedup', True))),
+            templates.createCheckbox(
+                u'Обменивать мандаринки на монеты', 'autoExchange',
+                self._asBool(cfg.get('autoExchange'))),
+            templates.createCheckbox(
+                u'Крутить автомат', 'autoSpin', self._asBool(cfg.get('autoSpin'))),
+        ]
+        repeatCount = int(cfg.get('repeatCount', 0) or 0)
+        column2 = [
+            templates.createRadioButtonGroup(
+                u'Поход для повтора', 'raidChoice', options, selected),
+            templates.createNumericStepper(
+                u'Походов подряд (0 — без ограничений)', 'repeatTimes',
+                repeatCount, 0, 50, 1, manual=True),
+            templates.createLabel(
+                u'Статус: %s' % status),
+        ]
+        # ModsSettingsAPI replaces the stored page only when settingsVersion
+        # grows; a constant number froze the page at the first launch for good.
+        version = max(_TEMPLATE_VERSION * 10000000000 + int(time.time()),
+                      self._lastVersion + 1)
+        self._lastVersion = version
+        template = {'modDisplayName': u'вРотЕнот',
+                    'settingsVersion': version,
+                    'enabled': bool(cfg.get('enabled', True)),
+                    'column1': column1, 'column2': column2}
+        baseline = {'enabled': bool(cfg.get('enabled', True)),
+                    'feedPet': bool(cfg.get('feed', True)),
+                    'takeReward': bool(cfg.get('receiveReward', True)),
+                    'sendRaid': bool(cfg.get('sendRaid', True)),
+                    'useBoosts': bool(cfg.get('speedup', True)),
+                    'autoExchange': self._asBool(cfg.get('autoExchange')),
+                    'autoSpin': self._asBool(cfg.get('autoSpin')),
+                    'repeatTimes': repeatCount,
+                    'raidChoice': selected}
+        return template, options, baseline, status
+
+    def _hookOpen(self, api):
+        if self._openHooked:
+            return
+        try:
+            if getattr(api, 'onWindowOpened', None) is None:
+                return
+            api.onWindowOpened += self._onWindowOpened
+            self._openHooked = True
+        except Exception:
+            self._owner._log.debug('panel: open hook failed:\n%s',
+                                   traceback.format_exc())
+
+    def _onWindowOpened(self, *args):
+        """Rebuild the page from live data before the window reads it."""
+        if not self._registered:
+            return
+        try:
+            from gui.modsSettingsApi import g_modsSettingsApi
+            template, options, baseline, status = self._buildTemplate()
+            key = (tuple(options), status)
+            if key == self._lastKey:
+                return
+            self._baseline = baseline
+            self._applied = {}
+            self._lastKey = key
+            try:
+                g_modsSettingsApi.onSettingsChanged -= self._onChanged
+            except Exception:
+                pass
+            g_modsSettingsApi.setModTemplate(self._LINKAGE, template,
+                                             self._onChanged, None)
+            self._owner._log.note('panel: refreshed on open: %d options, v=%s',
+                                  len(options), template['settingsVersion'])
+        except Exception:
+            self._owner._log.debug('panel: refresh on open failed:\n%s',
+                                   traceback.format_exc())
+
     def tryRegister(self, attempt=0):
         if self._registered:
             return
@@ -2105,7 +2240,6 @@ class _Panel(object):
         except Exception:
             return
         try:
-            cfg = self._readConfig()
             history = self._history()
             if not self._raidDataReady() and attempt < 6:
                 self._owner._log.debug('panel: raid data is not ready yet, '
@@ -2116,72 +2250,15 @@ class _Panel(object):
                 self._owner._log.debug('panel: no history yet, retry %d in 20s', attempt)
                 BigWorld.callback(20.0, lambda: self.tryRegister(attempt + 1))
                 return
-            options = [u'Авто — повторять последний поход']
-            self._options = [[]]
-            try:
-                current = [int(x) for x in (cfg.get('replaySlots') or [])]
-            except (TypeError, ValueError):
-                current = []
-            selected = 0
-            for item in history[:5]:
-                options.append(self._entryShort(item['when'], item['bonus'],
-                                                item['duration'], item['slots']))
-                self._options.append(list(item['slots']))
-                if current and sorted(current) == sorted(item['slots']):
-                    selected = len(self._options) - 1
-            try:
-                status = self._owner._statusShort()
-                self._owner._log.debug('panel: status=%s', status)
-            except Exception:
-                status = u'нет данных'
-                self._owner._log.debug('panel: status build failed:\n%s',
-                                       traceback.format_exc())
-            column1 = [
-                templates.createCheckbox(
-                    u'Кормить енота', 'feedPet', bool(cfg.get('feed', True))),
-                templates.createCheckbox(
-                    u'Забирать награду', 'takeReward',
-                    bool(cfg.get('receiveReward', True))),
-                templates.createCheckbox(
-                    u'Отправлять в поход', 'sendRaid',
-                    bool(cfg.get('sendRaid', True))),
-                templates.createCheckbox(
-                    u'Использовать бусты', 'useBoosts',
-                    bool(cfg.get('speedup', True))),
-                templates.createCheckbox(
-                    u'Обменивать мандаринки на монеты', 'autoExchange',
-                    self._asBool(cfg.get('autoExchange'))),
-                templates.createCheckbox(
-                    u'Крутить автомат', 'autoSpin', self._asBool(cfg.get('autoSpin'))),
-            ]
-            repeatCount = int(cfg.get('repeatCount', 0) or 0)
-            column2 = [
-                templates.createRadioButtonGroup(
-                    u'Поход для повтора', 'raidChoice', options, selected),
-                templates.createNumericStepper(
-                    u'Походов подряд (0 — без ограничений)', 'repeatTimes',
-                    repeatCount, 0, 50, 1, manual=True),
-                templates.createLabel(
-                    u'Статус на запуске: %s' % status),
-            ]
-            template = {'modDisplayName': u'вРотЕнот',
-                        'settingsVersion': _TEMPLATE_VERSION,
-                        'enabled': bool(cfg.get('enabled', True)),
-                        'column1': column1, 'column2': column2}
+            cfg = self._readConfig()
+            template, options, baseline, status = self._buildTemplate()
             self._applied = {}
-            self._baseline = {'enabled': bool(cfg.get('enabled', True)),
-                              'feedPet': bool(cfg.get('feed', True)),
-                              'takeReward': bool(cfg.get('receiveReward', True)),
-                              'sendRaid': bool(cfg.get('sendRaid', True)),
-                              'useBoosts': bool(cfg.get('speedup', True)),
-                              'autoExchange': self._asBool(cfg.get('autoExchange')),
-                              'autoSpin': self._asBool(cfg.get('autoSpin')),
-                              'repeatTimes': repeatCount,
-                              'raidChoice': selected}
+            self._baseline = baseline
+            self._lastKey = (tuple(options), status)
             self._owner._log.debug('panel: template version=%s baseline=%s',
-                                   _TEMPLATE_VERSION, self._baseline)
+                                   template['settingsVersion'], self._baseline)
             self._owner._log.debug('panel: options=%s selected=%s repeats=%s '
-                                   'checks=%s', options, selected,
+                                   'checks=%s', options, baseline.get('raidChoice'),
                                    cfg.get('repeatCount'),
                                    dict((key, cfg.get(key)) for key in
                                         ('enabled', 'feed', 'receiveReward',
@@ -2189,6 +2266,7 @@ class _Panel(object):
             g_modsSettingsApi.setModTemplate(self._LINKAGE, template,
                                              self._onChanged, None)
             self._registered = True
+            self._hookOpen(g_modsSettingsApi)
             self._owner._log.note('panel: settings page registered (%d options)',
                                   len(options))
         except Exception:
