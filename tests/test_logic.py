@@ -43,6 +43,9 @@ def setup():
 def fresh(mod, **cfg):
     auto = mod._AutoRaid()
     auto._cfg = dict(mod._DEFAULTS)
+    # these cases exercise the automatic receipt picker; the shipped default is
+    # "repeat", which is covered by test_clean_install_* below
+    auto._cfg['recipePolicy'] = 'preset'
     auto._cfg.update(cfg)
     auto._log = mod._Log(auto._cfg)
     return auto
@@ -682,11 +685,171 @@ def test_config_file_written():
     data = json.load(open(path))
     check(data.get('allowGold') == 0, 'defaults keep gold off until configured')
     check(data.get('maxGoldPerRaid') == 0, 'default config has no gold cap per raid')
-    check(data.get('recipePolicy') == 'preset', 'default recipe policy is preset receipts only')
+    check(data.get('recipePolicy') == 'repeat', 'default repeats the player own raid')
+    check(data.get('configVersion') == 2, 'default config carries the schema version')
     check(data.get('allowMixedRecipes') is True, 'default allows mixing when no preset fits')
     check(data.get('feedTargetState') == 3, 'default feed target is state 3')
     check(data.get('feedToRaidPoint') == 'auto', 'feed target tops up to the raid point only if needed')
     check(data.get('buyMissingFeed') is True, 'default config buys missing feed items')
+
+
+def test_clean_install_repeats_last_raid_from_statistics():
+    """A fresh install with no replay.json must resend the raid the game recorded."""
+    env = setup()
+    mod = import_mod()
+    st = _receiptSetup(env)
+    st.meta['raidStatistics'] = {
+        '0': {'components': [2, 3, 5], 'startTime': 1796196000}}
+    auto = mod._g_autoRaid
+    auto._step()
+    check(st.names() == ['start'], 'clean config -> repeat starts (%r)' % (st.names(),))
+    check(st.last('start')[1] == [2, 3, 5],
+          'statistics components are resent (%r)' % (st.last('start')[1],))
+
+
+def test_clean_install_repeats_handmade_raid_without_receipt():
+    """raidStatistics of a hand-made raid carries only components, no receiptID."""
+    env = setup()
+    mod = import_mod()
+    st = _receiptSetup(env)
+    st.meta['raidStatistics'] = {
+        '0': {'components': [2, 5, 6], 'startTime': 1796196000,
+              'bonus': {'credits': 15000}}}
+    auto = mod._g_autoRaid
+    auto._step()
+    check(st.names() == ['start'],
+          'hand-made raid is repeated too (%r)' % (st.names(),))
+    check(st.last('start')[1] == [2, 5, 6],
+          'its own components are reused (%r)' % (st.last('start')[1],))
+
+
+def test_clean_install_captures_and_repeats_running_raid():
+    env = setup()
+    mod = import_mod()
+    st = _receiptSetup(env)
+    st.raidState = env.RaidState.ACTIVE
+    st.raidData = {'componentIDs': [2, 3, 5], 'startTime': 1796196000,
+                   'duration': 3600}
+    auto = mod._g_autoRaid
+    auto._step()
+    check(os.path.isfile(auto._replayPath()), 'running raid captured to replay.json')
+    st.raidState = env.RaidState.NOT_ACTIVE
+    st.raidData = {}
+    st.calls = []
+    auto._step()
+    check(st.names() == ['start'], 'after it ends the same raid is sent (%r)'
+          % (st.names(),))
+    check(st.last('start')[1] == [2, 3, 5],
+          'captured slots are repeated (%r)' % (st.last('start')[1],))
+
+
+def test_migration_upgrades_untouched_preset_config():
+    env = setup()
+    import mod_nyPetRaid as mod
+    auto = mod._AutoRaid()
+    path = auto._configPath()
+    folder = os.path.dirname(path)
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    old = dict(mod._DEFAULTS)
+    old.pop('configVersion', None)
+    old['recipePolicy'] = 'preset'
+    fh = open(path, 'wb')
+    try:
+        fh.write(json.dumps(old))
+    finally:
+        fh.close()
+    cfg = auto._loadConfig()
+    check(cfg.get('recipePolicy') == 'repeat',
+          'old untouched preset becomes repeat (%r)' % (cfg.get('recipePolicy'),))
+    saved = json.load(open(path))
+    check(saved.get('recipePolicy') == 'repeat', 'migration is saved to disk')
+    check(saved.get('configVersion') == 2, 'schema version is stored (%r)'
+          % (saved.get('configVersion'),))
+
+
+def test_migration_keeps_explicit_preset_configurations():
+    env = setup()
+    import mod_nyPetRaid as mod
+    auto = mod._AutoRaid()
+    path = auto._configPath()
+    folder = os.path.dirname(path)
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    old = dict(mod._DEFAULTS)
+    old.pop('configVersion', None)
+    old['recipePolicy'] = 'preset'
+    old['priorityReceipts'] = [22]
+    fh = open(path, 'wb')
+    try:
+        fh.write(json.dumps(old))
+    finally:
+        fh.close()
+    cfg = auto._loadConfig()
+    check(cfg.get('recipePolicy') == 'preset',
+          'explicit preset with priorities is kept (%r)' % (cfg.get('recipePolicy'),))
+    saved = json.load(open(path))
+    check(saved.get('configVersion') == 2, 'schema version is stamped anyway')
+    saved['configVersion'] = 2
+    saved['recipePolicy'] = 'preset'
+    saved['priorityReceipts'] = []
+    fh = open(path, 'wb')
+    try:
+        fh.write(json.dumps(saved))
+    finally:
+        fh.close()
+    cfg2 = auto._loadConfig()
+    check(cfg2.get('recipePolicy') == 'preset',
+          'preset on the current schema is never rewritten (%r)'
+          % (cfg2.get('recipePolicy'),))
+
+
+def test_panel_auto_choice_forces_repeat():
+    env = setup()
+    import mod_nyPetRaid as mod
+    _receiptSetup(env)
+    auto = fresh(mod)
+    cfg = dict(auto._cfg)
+    cfg['configVersion'] = 2
+    cfg['recipePolicy'] = 'preset'
+    cfg['replaySlots'] = [1, 2, 3]
+    panel = mod._Panel(auto)
+    panel._writeConfig(cfg)
+    panel._options = [[], [1, 2, 3]]
+    panel._baseline = {'enabled': True, 'feedPet': True, 'takeReward': True,
+                       'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+                       'raidChoice': 1}
+    panel._applied = {}
+    panel._onChanged('ny.petraid', dict(panel._baseline, raidChoice=0))
+    data = json.load(open(auto._configPath()))
+    check(data.get('recipePolicy') == 'repeat',
+          'picking "Авто" turns repeat mode on (%r)' % (data.get('recipePolicy'),))
+    check(data.get('replaySlots') == [],
+          'picking "Авто" clears the pinned slots (%r)' % (data.get('replaySlots'),))
+
+
+def test_panel_unrelated_toggle_keeps_pinned_plan():
+    env = setup()
+    import mod_nyPetRaid as mod
+    _receiptSetup(env)
+    auto = fresh(mod)
+    cfg = dict(auto._cfg)
+    cfg['configVersion'] = 2
+    cfg['recipePolicy'] = 'repeat'
+    cfg['replaySlots'] = [4, 5, 6]
+    panel = mod._Panel(auto)
+    panel._writeConfig(cfg)
+    panel._options = [[], [1, 2, 3]]
+    panel._baseline = {'enabled': True, 'feedPet': True, 'takeReward': True,
+                       'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+                       'raidChoice': 0}
+    panel._applied = {}
+    panel._onChanged('ny.petraid', dict(panel._baseline, sendRaid=False))
+    data = json.load(open(auto._configPath()))
+    check(data.get('replaySlots') == [4, 5, 6],
+          'unchanged radio does not wipe the plan (%r)' % (data.get('replaySlots'),))
+    check(data.get('sendRaid') is False, 'the toggled checkbox is applied')
+    check(data.get('recipePolicy') == 'repeat', 'policy stays repeat')
 
 
 def test_repeat_captures_running_raid():

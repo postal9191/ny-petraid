@@ -5,8 +5,8 @@ Garage-only automation for the New Year raccoon:
   * receives a finished raid reward,
   * feeds the pet through the client gateway while its needs are below the
     raid threshold,
-  * starts the next raid with the fattest affordable receipt (gold is never
-    spent unless explicitly allowed in the config),
+  * repeats the player's own last raid (recipePolicy=repeat; the automatic
+    receipt picker is opt-in through recipePolicy=preset),
   * optionally burns raid boosts to shorten an active raid.
 
 Every server call is the same one the vanilla UI performs, on the player's own
@@ -25,11 +25,15 @@ _MOD_DIR_NAME = 'ny.petraid'
 # Base of the settings-page version: ModsSettingsAPI replaces a stored page
 # only when this number grows, so the pushed value adds the current timestamp.
 _TEMPLATE_VERSION = 9
+# Config schema version: an untouched config.json written by an older build is
+# upgraded on load (see _migrateConfig).
+_CFG_VERSION = 2
 _CFG_REL = os.path.join('mods', 'configs', _MOD_DIR_NAME, 'config.json')
 _LOG_NAME = 'raccoon.log'
 _LOG_LIMIT = 2 * 1024 * 1024
 
 _DEFAULTS = {
+    'configVersion': _CFG_VERSION,
     'enabled': True,
     'tick': 60,
     'feed': True,
@@ -38,7 +42,8 @@ _DEFAULTS = {
     'autoExchange': False,  # 1000 mandarins for one coin
     'autoSpin': False,      # use all available machine coins
     'speedupBurst': 5,
-    'recipePolicy': 'preset',
+    # repeat = resend the player's own last raid; preset = auto-pick a receipt
+    'recipePolicy': 'repeat',
     'sendRaid': True,
     'repeatCount': 0,
     'allowMixedRecipes': True,
@@ -207,6 +212,7 @@ class _AutoRaid(object):
         self._lastRepeatCount = None
         self._lastInfoRequest = 0.0
         self._lastSkipNote = 0.0
+        self._migrated = False
 
     # ---- lifecycle -----------------------------------------------------
 
@@ -214,10 +220,13 @@ class _AutoRaid(object):
         self._cfg = self._loadConfig()
         self._log = _Log(self._cfg)
         self._log.note('ny.petraid %s started, config keys: %s',
-                       '1.1.1', ', '.join(sorted(self._cfg.keys())))
+                       '1.1.2', ', '.join(sorted(self._cfg.keys())))
         if getattr(self, '_loadError', None):
             self._log.note('config.json not applied, defaults in use:\n%s',
                            self._loadError)
+        if self._migrated:
+            self._log.note('config migrated to v%s: recipePolicy=%s',
+                           _CFG_VERSION, self._cfg.get('recipePolicy'))
         try:
             self._log.note('paths: root=%s log=%s replay=%s config=%s',
                            _game_root(), self._log.path, self._replayPath(),
@@ -255,6 +264,7 @@ class _AutoRaid(object):
                     fh.close()
         except Exception:
             pass
+        loaded = None
         try:
             import json
             fh = open(path, 'r')
@@ -264,13 +274,67 @@ class _AutoRaid(object):
                 fh.close()
             if isinstance(loaded, dict):
                 cfg.update(loaded)
+            else:
+                loaded = None
         except Exception:
             self._loadError = traceback.format_exc()
+        if self._migrateConfig(cfg, loaded):
+            self._saveConfig(cfg)
+            self._migrated = True
         try:
             self._cfgMtime = os.path.getmtime(path)
         except Exception:
             self._cfgMtime = None
         return cfg
+
+    def _migrateConfig(self, cfg, loaded):
+        """Upgrade a config.json written by an older build.
+
+        Builds up to 1.1.1 wrote the auto-picker default ("preset") into
+        config.json on the first launch.  That default never repeats the
+        player's own raid, so an untouched file is switched to "repeat".
+        Returns True while the stored schema version is behind.
+        """
+        if not isinstance(loaded, dict):
+            return False
+        try:
+            version = int(loaded.get('configVersion', 1) or 1)
+        except (TypeError, ValueError):
+            version = 1
+        if version >= _CFG_VERSION:
+            return False
+        if cfg.get('recipePolicy') == 'preset' \
+                and not (cfg.get('priorityReceipts')
+                         or cfg.get('fixedSlots')
+                         or cfg.get('replaySlots')):
+            cfg['recipePolicy'] = 'repeat'
+        cfg['configVersion'] = _CFG_VERSION
+        return True
+
+    def _saveConfig(self, cfg):
+        try:
+            import json
+            path = self._configPath()
+            folder = os.path.dirname(path)
+            if not os.path.isdir(folder):
+                os.makedirs(folder)
+            text = json.dumps(cfg, ensure_ascii=True, indent=2, sort_keys=True)
+            tmp = path + '.tmp'
+            fh = open(tmp, 'wb')
+            try:
+                fh.write(text)
+            finally:
+                fh.close()
+            if os.path.isfile(path):
+                os.remove(path)
+            os.rename(tmp, path)
+            try:
+                self._cfgMtime = os.path.getmtime(path)
+            except Exception:
+                self._cfgMtime = None
+        except Exception:
+            if self._log is not None:
+                self._log.note('config save failed:\n%s', traceback.format_exc())
 
     def _maybeReloadConfig(self):
         """Pick up in-game UI changes without restarting the client."""
@@ -299,6 +363,8 @@ class _AutoRaid(object):
         cfg = dict(_DEFAULTS)
         if isinstance(loaded, dict):
             cfg.update(loaded)
+        if self._migrateConfig(cfg, loaded if isinstance(loaded, dict) else None):
+            self._saveConfig(cfg)
         self._cfg = cfg
         changed = [key for key in sorted(set(cfg) | set(old))
                    if cfg.get(key) != old.get(key)]
@@ -980,17 +1046,21 @@ class _AutoRaid(object):
         return None, None
 
     def _statsSlots(self, meta, receipts):
+        """Slots of the newest recorded raid: its own components, else its receipt."""
         try:
             stats = meta.get('raidStatistics') or {}
             entries = []
             for value in (stats.values() if isinstance(stats, dict) else []):
                 if isinstance(value, dict):
-                    entries.append((int(value.get('startTime') or 0),
-                                    value.get('receiptID')))
-            entries.sort(reverse=True)
+                    entries.append((int(value.get('startTime') or 0), value))
+            entries.sort(key=lambda item: item[0], reverse=True)
         except Exception:
             return []
-        for _, receiptId in entries:
+        for _, value in entries:
+            slots = _statComponents(value)
+            if len(slots) == 3:
+                return slots
+            receiptId = value.get('receiptID')
             if receiptId is None:
                 continue
             for category in ('public', 'secret'):
@@ -1038,8 +1108,9 @@ class _AutoRaid(object):
                         slots, source, (self._replay or {}).get('done'),
                         cfg.get('repeatCount'))
         if len(slots) != 3:
-            self._skip('repeat mode: no slots known yet (waiting for the running '
-                       'raid, replay.json or raid statistics)')
+            self._skip('repeat mode: no slots known yet — start one raid in the '
+                       'game manually once; the mod will send the same three '
+                       'every time after that')
             return None
         if not all(s in components for s in slots):
             self._skip('repeat slots %s reference unknown components' % (slots,))
@@ -1787,6 +1858,7 @@ class _Panel(object):
 
     def _readConfig(self):
         cfg = dict(_DEFAULTS)
+        loaded = None
         try:
             import json
             fh = open(self._owner._configPath(), 'r')
@@ -1798,6 +1870,7 @@ class _Panel(object):
                 cfg.update(loaded)
         except Exception:
             pass
+        self._owner._migrateConfig(cfg, loaded)
         return cfg
 
     def _writeConfig(self, cfg):
@@ -2334,17 +2407,23 @@ class _Panel(object):
                 if repeats is not None and repeats != int(cfg.get('repeatCount', 0) or 0):
                     cfg['repeatCount'] = repeats
                     changed.append('repeatCount')
-            if 'raidChoice' in settings:
+            if 'raidChoice' in settings and (
+                    not applied or settings.get('raidChoice') != applied.get('raidChoice')):
                 try:
                     index = int(settings['raidChoice'])
                 except (TypeError, ValueError):
                     index = 0
                 if 0 <= index < len(self._options):
                     slots = list(self._options[index])
+                    # "Авто" is index 0 (slots == []): picking it must still
+                    # force repeat mode, otherwise a clean config stays in the
+                    # auto-picker ("preset") policy and never repeats the raid.
                     if slots != list(cfg.get('replaySlots') or []):
                         cfg['replaySlots'] = slots
-                        cfg['recipePolicy'] = 'repeat'
                         changed.append('replaySlots')
+                    if cfg.get('recipePolicy') != 'repeat':
+                        cfg['recipePolicy'] = 'repeat'
+                        changed.append('recipePolicy')
             self._applied = dict((key, settings.get(key)) for key in settings)
             if not changed:
                 self._owner._log.note('panel: nothing to apply (values match config)')
@@ -2353,12 +2432,29 @@ class _Panel(object):
                                   dict((key, cfg.get(key)) for key in
                                        ('enabled', 'feed', 'receiveReward', 'sendRaid',
                                         'speedup', 'autoExchange', 'autoSpin',
-                                        'repeatCount', 'replaySlots')))
+                                        'repeatCount', 'replaySlots',
+                                        'recipePolicy')))
             self._writeConfig(cfg)
             self._owner._maybeReloadConfig()
         except Exception:
             self._owner._log.note('panel: change handler failed:\n%s',
                                   traceback.format_exc())
+
+
+def _statComponents(value):
+    """Component ids carried by a raidStatistics entry (hand-made raids have only these)."""
+    try:
+        if not isinstance(value, dict):
+            return []
+        for key in ('components', 'componentIDs'):
+            raw = value.get(key)
+            if raw:
+                slots = [int(x) for x in raw]
+                if len(slots) == 3:
+                    return slots
+    except (TypeError, ValueError):
+        pass
+    return []
 
 
 def _firstDuration(data):
