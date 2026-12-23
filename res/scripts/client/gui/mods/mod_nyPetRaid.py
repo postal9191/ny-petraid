@@ -220,7 +220,7 @@ class _AutoRaid(object):
         self._cfg = self._loadConfig()
         self._log = _Log(self._cfg)
         self._log.note('ny.petraid %s started, config keys: %s',
-                       '1.1.2', ', '.join(sorted(self._cfg.keys())))
+                       '1.1.3', ', '.join(sorted(self._cfg.keys())))
         if getattr(self, '_loadError', None):
             self._log.note('config.json not applied, defaults in use:\n%s',
                            self._loadError)
@@ -1136,7 +1136,9 @@ class _AutoRaid(object):
             self._skip('repeat slots %s are not affordable right now' % (slots,))
             return None
         if not self._goldAllowed(cfg, components, slots):
-            self._skip('repeat slots %s need gold but allowGold=0' % (slots,))
+            self._skip('repeat slots %s need %s gold but allowGold=0: tick '
+                       '"Разрешать тратить золото на поход" in the mod settings'
+                       % (slots, self._goldCost(components, slots)))
             return None
         done = int((self._replay or {}).get('done', 0) or 0)
         if count > 0 and done >= count:
@@ -2230,6 +2232,9 @@ class _Panel(object):
                 u'Отправлять в поход', 'sendRaid',
                 bool(cfg.get('sendRaid', True))),
             templates.createCheckbox(
+                u'Разрешать тратить золото на поход', 'allowGold',
+                bool(int(cfg.get('allowGold', 0) or 0))),
+            templates.createCheckbox(
                 u'Использовать бусты', 'useBoosts',
                 bool(cfg.get('speedup', True))),
             templates.createCheckbox(
@@ -2261,6 +2266,7 @@ class _Panel(object):
                     'feedPet': bool(cfg.get('feed', True)),
                     'takeReward': bool(cfg.get('receiveReward', True)),
                     'sendRaid': bool(cfg.get('sendRaid', True)),
+                    'allowGold': bool(int(cfg.get('allowGold', 0) or 0)),
                     'useBoosts': bool(cfg.get('speedup', True)),
                     'autoExchange': self._asBool(cfg.get('autoExchange')),
                     'autoSpin': self._asBool(cfg.get('autoSpin')),
@@ -2335,7 +2341,7 @@ class _Panel(object):
                                    cfg.get('repeatCount'),
                                    dict((key, cfg.get(key)) for key in
                                         ('enabled', 'feed', 'receiveReward',
-                                         'sendRaid', 'speedup')))
+                                         'sendRaid', 'allowGold', 'speedup')))
             g_modsSettingsApi.setModTemplate(self._LINKAGE, template,
                                              self._onChanged, None)
             self._registered = True
@@ -2399,6 +2405,17 @@ class _Panel(object):
                 if bool(cfg.get(cfgKey, _DEFAULTS[cfgKey])) != value:
                     changed.append(cfgKey)
                 cfg[cfgKey] = value
+            if 'allowGold' in settings:
+                # the checkbox is a bool, the config key is an int (0/1)
+                value = self._asBool(settings['allowGold'],
+                                     bool(int(cfg.get('allowGold', 0) or 0)))
+                current = bool(int(cfg.get('allowGold', 0) or 0))
+                if not (applied and 'allowGold' in applied
+                        and applied['allowGold'] == settings['allowGold']
+                        and value == current):
+                    if current != value:
+                        changed.append('allowGold')
+                    cfg['allowGold'] = 1 if value else 0
             if 'repeatTimes' in settings:
                 try:
                     repeats = max(0, int(settings['repeatTimes']))
@@ -2431,8 +2448,8 @@ class _Panel(object):
             self._owner._log.note('panel: applied %s -> %s', ', '.join(changed),
                                   dict((key, cfg.get(key)) for key in
                                        ('enabled', 'feed', 'receiveReward', 'sendRaid',
-                                        'speedup', 'autoExchange', 'autoSpin',
-                                        'repeatCount', 'replaySlots',
+                                        'allowGold', 'speedup', 'autoExchange',
+                                        'autoSpin', 'repeatCount', 'replaySlots',
                                         'recipePolicy')))
             self._writeConfig(cfg)
             self._owner._maybeReloadConfig()

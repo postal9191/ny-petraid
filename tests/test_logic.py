@@ -1993,6 +1993,89 @@ def test_panel_refreshes_live_history_on_open():
         _panel_unstub()
 
 
+def test_panel_gold_checkbox_writes_allow_gold():
+    env = setup()
+    import mod_nyPetRaid as mod
+    _receiptSetup(env)
+    auto = fresh(mod, allowGold=0)
+    panel = mod._Panel(auto)
+    panel._options = [[], [1, 2, 3]]
+    base = {'enabled': True, 'feedPet': True, 'takeReward': True,
+            'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+            'raidChoice': 1, 'allowGold': False}
+    panel._baseline = dict(base)
+    panel._applied = {}
+    panel._onChanged('ny.petraid', dict(base))
+    data = json.load(open(auto._configPath()))
+    check(data.get('allowGold') == 0 and not isinstance(data.get('allowGold'), bool),
+          'unchecked gold box keeps allowGold=0 (%r)' % (data.get('allowGold'),))
+    panel._onChanged('ny.petraid', dict(base, allowGold=True))
+    data = json.load(open(auto._configPath()))
+    check(data.get('allowGold') == 1 and not isinstance(data.get('allowGold'), bool),
+          'checked gold box stores int allowGold=1 (%r)' % (data.get('allowGold'),))
+    panel._onChanged('ny.petraid', dict(base, allowGold='false'))
+    data = json.load(open(auto._configPath()))
+    check(data.get('allowGold') == 0, "'false' as a string turns gold off (%r)"
+          % (data.get('allowGold'),))
+    panel._onChanged('ny.petraid', dict(base, allowGold=1))
+    data = json.load(open(auto._configPath()))
+    check(data.get('allowGold') == 1, 'numeric 1 also enables gold (%r)'
+          % (data.get('allowGold'),))
+
+
+def test_panel_gold_checkbox_in_template():
+    env = setup()
+    import mod_nyPetRaid as mod
+    _receiptSetup(env)
+    auto = fresh(mod, allowGold=1)
+    made = {}
+    gui, fake = _panel_stub(made)
+    try:
+        panel = mod._Panel(auto)
+        panel._writeConfig(dict(auto._cfg))
+        panel.tryRegister(attempt=6)
+        controls = []
+        for column in ('column1', 'column2'):
+            controls.extend(made['template'].get(column) or [])
+        gold = [c for c in controls
+                if c.get('type') == 'createCheckbox' and c['args'][1] == 'allowGold']
+        check(len(gold) == 1, 'gold checkbox is in the settings template (%r)' % (gold,))
+        check(gold and gold[0]['args'][2] is True,
+              'template shows the box ticked for allowGold=1 (%r)'
+              % (gold[0]['args'][2] if gold else None,))
+        check(panel._baseline.get('allowGold') is True,
+              'baseline carries allowGold (%r)' % (panel._baseline.get('allowGold'),))
+    finally:
+        _panel_unstub()
+
+
+def test_panel_gold_checkbox_unblocks_repeat():
+    """A repeat that needs gold stays blocked until the box is ticked."""
+    env = setup()
+    import mod_nyPetRaid as mod
+    st = _receiptSetup(env)
+    st.raidState = env.RaidState.NOT_ACTIVE
+    auto = fresh(mod, recipePolicy='repeat', allowGold=0)
+    auto._saveReplay([4, 5, 6], 11, 0)
+    auto._step()
+    check(st.names() == [], 'gold raid is not sent while allowGold=0 (%r)' % (st.names(),))
+    panel = mod._Panel(auto)
+    panel._options = [[], [4, 5, 6]]
+    base = {'enabled': True, 'feedPet': True, 'takeReward': True,
+            'sendRaid': True, 'useBoosts': True, 'repeatTimes': 0,
+            'raidChoice': 1, 'allowGold': False}
+    panel._baseline = dict(base)
+    panel._applied = {}
+    panel._onChanged('ny.petraid', dict(base, allowGold=True))
+    auto._cfg = panel._readConfig()
+    st.calls = []
+    auto._step()
+    check(st.names() == ['start'], 'after ticking the gold box the raid is sent (%r)'
+          % (st.names(),))
+    check(st.last('start')[1] == [4, 5, 6],
+          'the same gold raid is repeated (%r)' % (st.last('start')[1],))
+
+
 def main():
     tests = [value for name, value in sorted(globals().items()) if name.startswith('test_')]
     for test in tests:
